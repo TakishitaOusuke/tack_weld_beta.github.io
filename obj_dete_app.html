@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>仮溶接検出アプリ (ONNX版)</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            text-align: center;
+            margin: 0;
+            padding: 20px;
+            background-color: #f4f7f6;
+            color: #333;
+        }
+        h1 {
+            color: #2c3e50;
+        }
+        #loader {
+            font-size: 1.2em;
+            color: #555;
+            height: 30px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .container {
+            position: relative;
+            display: inline-block;
+            width: 640px;
+            max-width: 90vw; /* 画面幅に合わせて調整 */
+            height: 640px;
+            max-height: 90vw; /* 画面幅に合わせて調整 */
+            margin: 20px auto;
+            border: 3px solid #bdc3c7;
+            border-radius: 12px;
+            box-shadow: 0 6px 12px rgba(0,0,0,0.15);
+            overflow: hidden; /* ボーダーの内側に描画 */
+        }
+        video, canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            transform: scaleX(-1); /* 鏡写し */
+            border-radius: 9px;
+        }
+    </style>
+</head>
+<body>
+    <h1>仮溶接 リアルタイム検出</h1>
+    <p id="loader">AIモデルを読み込んでいます...</p>
+    <div class="container">
+        <video id="video" width="640" height="640" autoplay playsinline muted></video>
+        <canvas id="canvas" width="640" height="640"></canvas>
+    </div>
+
+    <!-- ONNX Runtime WebライブラリをCDNから読み込む -->
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+
+    <script>
+        // ==========================================================
+        // --- ★設定項目★ ---
+        // ==========================================================
+        const MODEL_PATH = 'best.onnx'; // ONNXモデルへのパス
+        // あなたが学習させたクラス名を、学習時と同じ順番で配列にしてください
+        const CLASS_NAMES = ['OK', 'NG'];
+        // ==========================================================
+
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const loader = document.getElementById('loader');
+
+        async function main() {
+            try {
+                // 1. ONNX Runtimeのセッションを作成
+                const session = await ort.InferenceSession.create(MODEL_PATH, { executionProviders: ['wasm'] });
+                console.log("モデル読み込み完了");
+                loader.textContent = "カメラを準備しています...";
+                
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'environment' } // 背面カメラを優先
+                });
+                video.srcObject = stream;
+                
+                video.onloadeddata = () => {
+                    loader.style.display = "none";
+                    console.log("検出開始");
+                    detectFrame(session);
+                };
+            } catch (e) {
+                console.error(e);
+                loader.textContent = "エラー: " + e.message;
+            }
+        }
+
+        async function detectFrame(session) {
+            // ビデオのサイズを取得
+            const videoWidth = video.videoWidth;
+            const videoHeight = video.videoHeight;
+            canvas.width = videoWidth;
+            canvas.height = videoHeight;
+            
+            // 3. ビデオフレームをモデルの入力サイズ(640x640)に変換
+            const tempCanvas = document.createElement('canvas');
+            tempCanvas.width = 640;
+            tempCanvas.height = 640;
+            const tempCtx = tempCanvas.getContext('2d');
+            tempCtx.drawImage(video, 0, 0, 640, 640);
+            const imageData = tempCtx.getImageData(0, 0, 640, 640);
+            const { data } = imageData;
+
+            // HWC to CHW and normalize
+            const float32Data = new Float32Array(3 * 640 * 640);
+            for (let i = 0, j = 0; i < data.length; i += 4, j++) {
+                float32Data[j] = data[i] / 255.0; // R
+                float32Data[j + 640 * 640] = data[i + 1] / 255.0; // G
+                float32Data[j + 2 * 640 * 640] = data[i + 2] / 255.0; // B
+            }
+            const inputTensor = new ort.Tensor('float32', float32Data, [1, 3, 640, 640]);
+
+            // 4. 推論の実行
+            const feeds = { images: inputTensor };
+            const results = await session.run(feeds);
+            
+            // 5. 後処理と描画
+            renderPredictions(results.output0.data, 0.45, 0.25, videoWidth, videoHeight);
+            
+            requestAnimationFrame(() => detectFrame(session));
+        }
+        
+        function renderPredictions(data, iou_threshold, conf_threshold, videoWidth, videoHeight) {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            let boxes = [];
+            const class_count = CLASS_NAMES.length;
+            const stride = class_count + 5; // x, y, w, h, conf, class_probs...
+            for (let i = 0; i < 25200; ++i) { // 25200 = 80*80 + 40*40 + 20*20
+                const conf = data[i * stride + 4];
+                if (conf < conf_threshold) continue;
+                
+                const [x_center, y_center, w, h] = data.slice(i * stride, i * stride + 4);
+                
+                let max_prob = 0;
+                let class_id = -1;
+                for (let j = 0; j < class_count; j++) {
+                    const prob = data[i * stride + 5 + j];
+                    if (prob > max_prob) {
+                        max_prob = prob;
+                        class_id = j;
+                    }
+                }
+                
+                if (max_prob > 0) {
+                    boxes.push({
+                        class_id: class_id,
+                        score: conf * max_prob,
+                        box: [x_center - w / 2, y_center - h / 2, w, h]
+                    });
+                }
+            }
+
+            boxes.sort((a, b) => b.score - a.score);
+            const result = [];
+            while (boxes.length > 0) {
+                result.push(boxes.shift());
+                const iou = (boxA, boxB) => {
+                    const xA = Math.max(boxA[0], boxB[0]);
+                    const yA = Math.max(boxA[1], boxB[1]);
+                    const xB = Math.min(boxA[0] + boxA[2], boxB[0] + boxB[2]);
+                    const yB = Math.min(boxA[1] + boxA[3], boxB[1] + boxB[3]);
+                    const interArea = Math.max(0, xB - xA) * Math.max(0, yB - yA);
+                    return interArea / (boxA[2] * boxA[3] + boxB[2] * boxB[3] - interArea);
+                }
+                boxes = boxes.filter(box => iou(result[result.length-1].box, box.box) < iou_threshold);
+            }
+
+            // 描画スケールを計算
+            const scaleX = videoWidth / 640;
+            const scaleY = videoHeight / 640;
+
+            result.forEach(({box, class_id, score}) => {
+                const [x, y, w, h] = box.map((val, i) => i % 2 === 0 ? val * scaleX : val * scaleY);
+                
+                const label = `${CLASS_NAMES[class_id]} (${(score * 100).toFixed(1)}%)`;
+                const color = CLASS_NAMES[class_id] === 'OK' ? '#3498db' : '#e74c3c'; // OKは青、NGは赤
+
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 3;
+                ctx.strokeRect(x, y, w, h);
+                
+                ctx.fillStyle = color;
+                const textWidth = ctx.measureText(label).width;
+                ctx.fillRect(x - 1, y - 22, textWidth + 6, 22);
+                
+                ctx.fillStyle = '#ffffff';
+                ctx.font = '16px sans-serif';
+                ctx.fillText(label, x + 2, y - 5);
+            });
+        }
+
+        main();
+    </script>
+</body>
+</html>
